@@ -1,81 +1,138 @@
-<!DOCTYPE html>
-<html lang="th">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>HWID Key Manager — Admin</title>
-  <link rel="stylesheet" href="admin.css" />
-</head>
-<body>
+const express = require('express');
+const cors = require('cors');
+const { createClient } = require('@libsql/client');
+const { v4: uuidv4 } = require('uuid');
+const path = require('path');
 
-  <!-- LOGIN -->
-  <div id="login-screen">
-    <div class="login-box">
-      <div class="login-icon">🔐</div>
-      <div class="login-title">Admin Panel</div>
-      <div class="login-sub">ใส่ Server URL และ Admin Secret</div>
-      <input id="l-url" type="text" placeholder="https://api-production-1399.up.railway.app/" />
-      <input id="l-secret" type="password" placeholder="Admin Secret" />
-      <div id="l-error" class="login-error" style="display:none;">❌ ไม่สามารถเชื่อมต่อได้</div>
-      <button onclick="doAdminLogin()">🔓 เข้าสู่ระบบ</button>
-    </div>
-  </div>
+const app = express();
+const PORT = process.env.PORT || 3000;
 
-  <!-- APP -->
-  <div id="app" style="display:none;">
-    <div class="wrap">
+// ===== ADMIN SECRET =====
+const ADMIN_SECRET = process.env.ADMIN_SECRET || 'supersecret-admin-2024';
 
-      <div class="header">
-        <div class="title">🔑 HWID Key Manager <span class="badge">Admin</span></div>
-        <div class="header-actions">
-          <button class="btn-create" onclick="openCreate()">+ สร้าง Key ใหม่</button>
-          <button class="btn-logout" onclick="doLogout()">🚪 ออก</button>
-        </div>
-      </div>
+// ===== DATABASE =====
+const db = createClient({
+  url: 'file:' + path.join(__dirname, 'keys.db'),
+});
 
-      <div class="stats">
-        <div class="stat"><div class="stat-label">Key ทั้งหมด</div><div class="stat-val" id="s-total">0</div></div>
-        <div class="stat"><div class="stat-label">Active</div><div class="stat-val green" id="s-active">0</div></div>
-        <div class="stat"><div class="stat-label">Locked</div><div class="stat-val red" id="s-locked">0</div></div>
-        <div class="stat"><div class="stat-label">HWID ผูกแล้ว</div><div class="stat-val blue" id="s-hwid">0</div></div>
-      </div>
+async function initDb() {
+  await db.execute(`
+    CREATE TABLE IF NOT EXISTS keys (
+      id TEXT PRIMARY KEY,
+      key TEXT UNIQUE NOT NULL,
+      label TEXT DEFAULT '',
+      hwid TEXT DEFAULT NULL,
+      status TEXT DEFAULT 'active',
+      created_at INTEGER NOT NULL,
+      last_used INTEGER DEFAULT NULL
+    )
+  `);
+}
 
-      <div class="table-wrap">
-        <div class="table-head">
-          <div class="th">Label</div>
-          <div class="th">API Key</div>
-          <div class="th">HWID</div>
-          <div class="th">สถานะ</div>
-          <div class="th">สร้างเมื่อ</div>
-          <div class="th">จัดการ</div>
-        </div>
-        <div id="key-list"></div>
-      </div>
+// ===== MIDDLEWARE =====
+app.use(cors());
+app.use(express.json());
 
-    </div>
-  </div>
+function requireAdmin(req, res, next) {
+  const secret = req.headers['x-admin-secret'];
+  if (secret !== ADMIN_SECRET) {
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
+  next();
+}
 
-  <!-- Modal -->
-  <div class="overlay" id="createModal">
-    <div class="modal">
-      <div class="modal-title">🔑 สร้าง Key ใหม่</div>
-      <div class="field">
-        <label>Label (ไม่บังคับ)</label>
-        <input id="f-label" type="text" placeholder="เช่น User A" />
-      </div>
-      <div class="new-key-box" id="newKeyBox" style="display:none;">
-        <div class="new-key-label">✅ Key ของคุณ — คัดลอกไว้ก่อนปิด!</div>
-        <div class="new-key-val" id="newKeyVal"></div>
-        <div class="new-key-warn">⚠️ Key นี้จะแสดงเพียงครั้งเดียว</div>
-      </div>
-      <div class="modal-actions">
-        <button class="btn-cancel" onclick="closeCreate()">ปิด</button>
-        <button class="btn-confirm" id="createConfirmBtn" onclick="doCreate()">✨ สร้าง</button>
-      </div>
-    </div>
-  </div>
+// ============================================================
+// CLIENT ROUTES
+// ============================================================
 
-  <div class="toast" id="toast"></div>
-  <script src="admin.js"></script>
-</body>
-</html>
+app.post('/api/verify', async (req, res) => {
+  const { key, hwid } = req.body;
+
+  if (!key || !hwid) {
+    return res.status(400).json({ success: false, error: 'Missing key or hwid' });
+  }
+
+  const result = await db.execute({ sql: 'SELECT * FROM keys WHERE key = ?', args: [key] });
+  const row = result.rows[0];
+
+  if (!row) {
+    return res.json({ success: false, error: 'Key not found' });
+  }
+
+  if (row.status === 'locked') {
+    return res.json({ success: false, error: 'Key is locked' });
+  }
+
+  if (!row.hwid) {
+    await db.execute({
+      sql: 'UPDATE keys SET hwid = ?, last_used = ? WHERE key = ?',
+      args: [hwid, Date.now(), key]
+    });
+    return res.json({ success: true, message: 'Key activated on this device' });
+  }
+
+  if (row.hwid !== hwid) {
+    return res.json({ success: false, error: 'Key is bound to another device' });
+  }
+
+  await db.execute({ sql: 'UPDATE keys SET last_used = ? WHERE key = ?', args: [Date.now(), key] });
+  return res.json({ success: true, message: 'Access granted' });
+});
+
+// ============================================================
+// ADMIN ROUTES
+// ============================================================
+
+app.get('/admin/keys', requireAdmin, async (req, res) => {
+  const result = await db.execute('SELECT * FROM keys ORDER BY created_at DESC');
+  res.json(result.rows);
+});
+
+app.post('/admin/keys', requireAdmin, async (req, res) => {
+  const { label } = req.body;
+  const key = 'ak_' + uuidv4().replace(/-/g, '').slice(0, 32);
+  const id = uuidv4();
+  const now = Date.now();
+
+  await db.execute({
+    sql: 'INSERT INTO keys (id, key, label, status, created_at) VALUES (?, ?, ?, ?, ?)',
+    args: [id, key, label || '', 'active', now]
+  });
+
+  res.json({ success: true, key, id });
+});
+
+app.patch('/admin/keys/:id/lock', requireAdmin, async (req, res) => {
+  const result = await db.execute({ sql: 'SELECT * FROM keys WHERE id = ?', args: [req.params.id] });
+  const row = result.rows[0];
+  if (!row) return res.status(404).json({ error: 'Not found' });
+
+  const newStatus = row.status === 'active' ? 'locked' : 'active';
+  await db.execute({ sql: 'UPDATE keys SET status = ? WHERE id = ?', args: [newStatus, req.params.id] });
+  res.json({ success: true, status: newStatus });
+});
+
+app.patch('/admin/keys/:id/reset-hwid', requireAdmin, async (req, res) => {
+  const result = await db.execute({ sql: 'SELECT * FROM keys WHERE id = ?', args: [req.params.id] });
+  const row = result.rows[0];
+  if (!row) return res.status(404).json({ error: 'Not found' });
+
+  await db.execute({ sql: 'UPDATE keys SET hwid = NULL WHERE id = ?', args: [req.params.id] });
+  res.json({ success: true, message: 'HWID reset' });
+});
+
+app.delete('/admin/keys/:id', requireAdmin, async (req, res) => {
+  await db.execute({ sql: 'DELETE FROM keys WHERE id = ?', args: [req.params.id] });
+  res.json({ success: true });
+});
+
+// ===== START =====
+initDb().then(() => {
+  app.listen(PORT, () => {
+    console.log(`✅ HWID Server running on port ${PORT}`);
+    console.log(`🔑 Admin Secret: ${ADMIN_SECRET}`);
+  });
+}).catch(err => {
+  console.error('Failed to init DB:', err);
+  process.exit(1);
+});
